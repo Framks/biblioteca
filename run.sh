@@ -7,7 +7,8 @@
 #   ./run.sh --test       roda os testes do backend e sai
 #   ./run.sh --help
 #
-# Ctrl+C encerra tudo o que o script iniciou.
+# Para sair: Ctrl+C, "q" + Enter ou fechar o terminal. Tudo o que o script iniciou é encerrado junto,
+# e se o backend ou o frontend parar sozinho, o outro também é encerrado.
 set -euo pipefail
 
 RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +24,7 @@ for arg in "$@"; do
     --postgres) USAR_POSTGRES=true ;;
     --back) SO_BACK=true ;;
     --test) SO_TESTES=true ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "Opção desconhecida: $arg (veja ./run.sh --help)"; exit 1 ;;
   esac
 done
@@ -33,6 +34,10 @@ aviso() { printf '\033[1;33m⚠ %s\033[0m\n' "$*"; }
 erro() { printf '\033[1;31m✖ %s\033[0m\n' "$*"; exit 1; }
 
 command -v java >/dev/null || erro "Java não encontrado. Instale o JDK 21 ou superior."
+# Verifica o npm antes de compilar o backend, para não esperar a compilação e só então falhar.
+if ! $SO_TESTES && ! $SO_BACK && [ -f "$FRONT/package.json" ]; then
+  command -v npm >/dev/null || erro "npm não encontrado (necessário para o frontend). Instale o Node.js 18+ ou use ./run.sh --back."
+fi
 
 # Ativa os hooks do repositório (política de arquivos .md) se ainda não estiverem ativos.
 if git -C "$RAIZ" rev-parse >/dev/null 2>&1 && [ "$(git -C "$RAIZ" config core.hooksPath || true)" != ".githooks" ]; then
@@ -53,14 +58,18 @@ matar_arvore() {
   kill "$pid" 2>/dev/null || true
 }
 encerrar() {
-  trap - INT TERM EXIT
+  trap - INT TERM HUP EXIT
   echo
   info "Encerrando..."
   for pid in "${PIDS[@]}"; do matar_arvore "$pid"; done
   wait 2>/dev/null || true
   if [ -n "$CONTAINER" ]; then docker stop "$CONTAINER" >/dev/null 2>&1 || true; fi
 }
-trap encerrar INT TERM EXIT
+# Ctrl+C (INT), kill (TERM) e fechar o terminal (HUP) saem do script; a saída dispara o trap EXIT.
+trap encerrar EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ---------- banco ----------
 if $USAR_POSTGRES; then
@@ -109,7 +118,6 @@ curl -sf "$API/genres" >/dev/null 2>&1 || erro "O backend não respondeu em 3 mi
 
 # ---------- frontend ----------
 if ! $SO_BACK && [ -f "$FRONT/package.json" ]; then
-  command -v npm >/dev/null || erro "npm não encontrado (necessário para o frontend)."
   info "Subindo o frontend..."
   ( cd "$FRONT" && { [ -d node_modules ] || npm install; } && npm run dev ) &
   PIDS+=($!)
@@ -119,6 +127,7 @@ fi
 
 echo
 info "Pronto!"
+! $SO_BACK && [ -f "$FRONT/package.json" ] && echo "  Frontend:     http://localhost:5173  (se a porta estiver ocupada, o Vite mostra outra acima)"
 echo "  API:          $API   (coleção do Postman em docs/postman/)"
 $USAR_POSTGRES || echo "  Console H2:   http://localhost:8080/h2-console  (JDBC URL: jdbc:h2:file:./data/biblioteca)"
 echo
@@ -127,5 +136,24 @@ echo "    administrador  admin@biblioteca.local        ${ADMIN_SENHA_INICIAL:-ad
 echo "    funcionário    funcionario@biblioteca.local  func12345"
 echo "    leitor         leitor@biblioteca.local       leitor12345"
 echo "    visitante      (sem login: GET /catalog/books)"
-echo "  Ctrl+C para encerrar."
-wait
+echo
+echo "  Para encerrar: Ctrl+C ou digite q + Enter."
+
+# Fica de olho nos processos e no teclado. Sai do laço (e o trap EXIT encerra tudo) quando:
+#   - o usuário digita q/sair (ou Ctrl+D);
+#   - o backend ou o frontend para sozinho.
+# Ctrl+C e o fechamento do terminal são tratados pelo trap.
+while true; do
+  for pid in "${PIDS[@]}"; do
+    kill -0 "$pid" 2>/dev/null || { aviso "Um dos processos parou sozinho (veja a saída acima). Encerrando o resto."; exit 1; }
+  done
+  if [ -t 0 ]; then
+    if read -r -t 1 cmd; then
+      case "${cmd,,}" in q|quit|sair|exit) exit 0 ;; esac
+    elif [ $? -le 128 ]; then
+      exit 0 # Ctrl+D (fim da entrada)
+    fi
+  else
+    sleep 1
+  fi
+done
