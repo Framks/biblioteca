@@ -9,7 +9,7 @@ Trabalho final da disciplina de Linguagem de Programação (UFC).
 
 ## Rodando localmente
 
-Pré-requisitos: JDK 21+ (e Docker, só para `--postgres`; Node, quando o frontend existir).
+Pré-requisitos: JDK 21+, Node.js 18+ (para o frontend) e Docker (só para `--postgres`).
 
 ```bash
 ./run.sh              # backend (H2) + frontend
@@ -17,7 +17,9 @@ Pré-requisitos: JDK 21+ (e Docker, só para `--postgres`; Node, quando o fronte
 ./run.sh --test       # testes do backend
 ```
 
-API em `http://localhost:8080/api/v1`. Localmente, já existem contas e registros de exemplo:
+Para parar, aperte Ctrl+C, digite `q` + Enter ou feche o terminal: o backend e o frontend são encerrados juntos.
+
+Frontend em `http://localhost:5173` e API em `http://localhost:8080/api/v1`. Localmente, já existem contas e registros de exemplo:
 
 | Tipo | Login | Senha |
 |---|---|---|
