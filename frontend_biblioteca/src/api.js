@@ -16,7 +16,8 @@ export async function request(path, options = {}, retry = true) {
   if (response.status === 401 && token && retry) { await refresh(); return request(path, options, false) }
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error([error.message || `Não foi possível concluir a operação (${response.status}).`, ...(error.fields || []).map(f => `${f.field}: ${f.message}`)].join(' '))
+    const message = [error.message || `Não foi possível concluir a operação (${response.status}).`, ...(error.fields || []).map(f => `${f.field}: ${f.message}`)].join(' ')
+    throw Object.assign(new Error(message), { code: error.code })
   }
   if (response.status === 204) return null
   if (options.raw) return response.blob()

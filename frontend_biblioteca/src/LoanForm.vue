@@ -13,7 +13,7 @@ const days = ref('')
 const error = ref('')
 const loadingOptions = ref(true)
 const loadingCopies = ref(false)
-const submitting = ref(false)
+const submitting = defineModel('submitting', { type: Boolean })
 const optionsRequest = new AbortController()
 
 const book = computed(() => books.value.find(item => item.id === bookId.value))
