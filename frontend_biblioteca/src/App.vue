@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { request, send, setToken, restoreSession } from './api'
 import { formatDate as date } from './dates'
+import AppDialog from './AppDialog.vue'
 import Extras from './Extras.vue'
 import LoanForm from './LoanForm.vue'
 
@@ -11,10 +12,15 @@ const books = ref([]), readers = ref([]), loans = ref([]), genres = ref([]), cop
 const loanStatus = ref('')
 const extra = ref(''), extraData = ref(null), filters = ref({ field:'titulo', genre:'', status:'' })
 const form = ref({}), credentials = ref({ email: '', senha: '' }), pagination = ref({page: 0, totalPages: 0})
+const signingIn = ref(false)
 const savingForm = ref(false)
+const savingLoan = ref(false)
 const addingCopies = ref(false)
+const copyNotice = ref('')
+const renewingItems = ref(new Set())
 const copyQuantity = ref(1)
 const maxCopiesPerBatch = 50
+const renewalLimitMessage = 'Limite de renovações atingido.'
 const colors = ['#c85d3b','#d59a32','#536b59','#9b7048','#576b82','#7c5a76']
 const nav = [
   {id:'catalogo', label:'Catálogo', icon:'▦'}, {id:'meus', label:'Meus empréstimos', icon:'◷', permission:'loan_read_own'},
@@ -26,10 +32,26 @@ const nav = [
 const visibleNav = computed(() => nav.filter(n => !n.permission || user.value?.permissoes?.includes(n.permission)))
 const title = computed(() => nav.find(n => n.id === page.value)?.label || 'Catálogo')
 const can = permission => user.value?.permissoes?.includes(permission)
+const canRenew = computed(() => can('loan_renew') || can('loan_renew_own'))
+const dialogBusy = computed(() => signingIn.value || savingForm.value || savingLoan.value || addingCopies.value)
+const dialogTitle = computed(() => loginOpen.value ? 'Bem-vindo de volta' : {
+  book: 'Detalhes do livro',
+  bookForm: form.value.id ? 'Editar livro' : 'Cadastrar livro',
+  readerForm: form.value.id ? 'Editar leitor' : 'Cadastrar leitor',
+  loanForm: 'Novo empréstimo',
+  return: 'Registrar devolução',
+  userForm: 'Cadastrar usuário',
+}[modal.value])
 const items = value => Array.isArray(value) ? value : value?.content || []
 const genreNames = book => (book.generos || []).map(g => typeof g === 'string' ? g : g.nome)
 function showError(e) { error.value = e.message || 'Não foi possível conectar ao servidor.' }
-function notify(message) { notice.value = message; setTimeout(() => { notice.value = '' }, 3500) }
+let noticeTimeout
+function notify(message) {
+  clearTimeout(noticeTimeout)
+  notice.value = message
+  noticeTimeout = setTimeout(() => { notice.value = '' }, 3500)
+}
+onUnmounted(() => clearTimeout(noticeTimeout))
 async function load(target = page.value, index = 0) {
   busy.value = true; error.value = ''
   try {
@@ -58,8 +80,9 @@ async function load(target = page.value, index = 0) {
 }
 function navigate(id) { page.value = id; menu.value = false; search.value = ''; load(id) }
 async function login() {
-  error.value = ''; busy.value = true
-  try { const data = await send('/auth/login','POST',credentials.value); setToken(data.accessToken); user.value = data.usuario; credentials.value = {email:'',senha:''}; loginOpen.value = false; navigate(can('loan_read_own') ? 'meus' : 'catalogo'); notify('Bem-vindo(a) de volta!') } catch(e) { showError(e) } finally { busy.value = false }
+  if (signingIn.value) return
+  error.value = ''; signingIn.value = true
+  try { const data = await send('/auth/login','POST',credentials.value); setToken(data.accessToken); user.value = data.usuario; credentials.value = {email:'',senha:''}; loginOpen.value = false; navigate(can('loan_read_own') ? 'meus' : 'catalogo'); notify('Bem-vindo(a) de volta!') } catch(e) { showError(e) } finally { signingIn.value = false }
 }
 function clearSession() {
   setToken(null)
@@ -100,10 +123,15 @@ function openUserSessions(member) {
   }
 }
 async function openBook(book) {
+  error.value = ''
+  copyNotice.value = ''
   selected.value = book
   copies.value = []
   copyQuantity.value = 1
   modal.value = 'book'
+  await refreshBookCopies(book)
+}
+async function refreshBookCopies(book) {
   if (!can('copy_read')) return
 
   try {
@@ -116,6 +144,13 @@ async function openBook(book) {
     }
   } catch (e) {
     if (modal.value === 'book' && selected.value?.id === book.id) showError(e)
+  }
+}
+async function refreshAfterExtra(kind) {
+  await load(page.value, pagination.value.page)
+  if (kind === 'copy' && modal.value === 'book') await refreshBookCopies(selected.value)
+  if (kind === 'genres') {
+    try { genres.value = items(await request('/genres')) } catch (e) { showError(e) }
   }
 }
 async function openForm(type, value = null) {
@@ -140,7 +175,6 @@ async function loanSaved() {
   await load()
 }
 function closeModal() {
-  if (savingForm.value || addingCopies.value) return
   loginOpen.value = false
   modal.value = ''
   error.value = ''
@@ -181,17 +215,43 @@ async function submitForm() {
   } catch(e) { showError(e) } finally { savingForm.value = false }
 }
 async function action(path, method, body, message) { error.value = ''; try { await send(path,method,body); notify(message); await load() } catch(e) { showError(e) } }
+async function renewLoanItem(loan, item) {
+  if (item.renovacoesRestantes === 0 || renewingItems.value.has(item.id)) return
+  renewingItems.value.add(item.id)
+  error.value = ''
+  try {
+    const updated = await send(`/loans/items/${item.id}/renew`, 'POST')
+    const updatedItem = updated.itens.find(entry => entry.id === item.id)
+    updateLoanItem(loan.id, item.id, updatedItem)
+    notify('Empréstimo renovado.')
+  } catch (e) {
+    if (e.code === 'RENEWAL_LIMIT_REACHED') {
+      updateLoanItem(loan.id, item.id, { renovacoesRestantes: 0 })
+    } else {
+      showError(e)
+    }
+  } finally {
+    renewingItems.value.delete(item.id)
+  }
+}
+function updateLoanItem(loanId, itemId, changes) {
+  const loan = loans.value.find(entry => entry.id === loanId)
+  const item = loan?.itens.find(entry => entry.id === itemId)
+  if (item) Object.assign(item, changes)
+}
 async function addCopies() {
   if (addingCopies.value) return
   addingCopies.value = true
   error.value = ''
+  copyNotice.value = ''
   const book = selected.value
   const quantity = copyQuantity.value
   try {
     await createCopies(book.id, quantity)
     await load(page.value, pagination.value.page)
-    await openBook(book)
-    notify(quantity === 1 ? 'Exemplar adicionado.' : `${quantity} exemplares adicionados.`)
+    await refreshBookCopies(book)
+    copyQuantity.value = 1
+    copyNotice.value = quantity === 1 ? 'Exemplar adicionado.' : `${quantity} exemplares adicionados.`
   } catch (e) {
     showError(e)
   } finally {
@@ -214,7 +274,7 @@ onMounted(async () => { try { genres.value = items(await request('/genres')) } c
     <main class="main">
       <header class="topbar"><div class="top-left"><button class="menu-btn" aria-label="Abrir menu" @click="menu = true">☰</button><div><span class="breadcrumb">Estante Livre / </span><strong>{{ title }}</strong></div></div><div class="top-actions"><template v-if="user"><span class="user-name">{{ user.nome }}</span><button class="btn btn-outline" @click="logout">Sair</button></template><button v-else class="btn btn-dark" @click="loginOpen = true; error = ''">Entrar</button></div></header>
       <div class="content">
-        <div v-if="error" class="alert" role="alert">{{ error }} <button @click="error = ''" aria-label="Fechar aviso">×</button></div>
+        <div v-if="error && !loginOpen && !modal" class="alert" role="alert">{{ error }} <button @click="error = ''" aria-label="Fechar aviso">×</button></div>
         <div class="page-head"><div><span class="eyebrow">BIBLIOTECA COMUNITÁRIA</span><h1>{{ title }}</h1><p>{{ {catalogo:'Histórias que conectam pessoas. Explore nosso acervo.',acervo:'Gerencie os livros e exemplares da biblioteca.',leitores:'Acompanhe as pessoas da nossa comunidade.',circulacao:'Acompanhe empréstimos e devoluções.',meus:'Acompanhe suas leituras e prazos.',relatorios:'Uma visão da circulação da biblioteca.',equipe:'Pessoas que cuidam da biblioteca.',config:'Parâmetros de funcionamento da biblioteca.',auditoria:'Histórico de ações do sistema.',sessoes:'Gerencie seus acessos ativos.'}[page] }}</p></div><button v-if="page === 'acervo' && can('book_create')" class="btn btn-primary" @click="openForm('bookForm')">＋ Novo livro</button><button v-if="page === 'leitores' && can('reader_create')" class="btn btn-primary" @click="openForm('readerForm')">＋ Novo leitor</button><button v-if="page === 'circulacao' && can('loan_create')" class="btn btn-primary" @click="openForm('loanForm')">＋ Novo empréstimo</button><button v-if="page === 'equipe'" class="btn btn-primary" @click="openForm('userForm')">＋ Novo usuário</button><button v-if="page === 'relatorios'" class="btn btn-outline" @click="downloadReport">Exportar CSV</button></div>
         <p v-if="busy" class="loading" role="status">Carregando...</p>
         <template v-if="page === 'catalogo' || page === 'acervo'">
@@ -255,10 +315,15 @@ onMounted(async () => { try { genres.value = items(await request('/genres')) } c
                     <td>{{ date(item.dataDevolucaoPrevista) }}</td>
                     <td>{{ item.situacao }}</td>
                     <td>
-                      <template v-if="!item.dataDevolucaoReal">
-                        <button v-if="can('loan_renew') || can('loan_renew_own')" class="text-btn" @click="action(`/loans/items/${item.id}/renew`, 'POST', undefined, 'Empréstimo renovado.')">Renovar</button>
-                        <button v-if="can('loan_return')" class="text-btn" @click="selected = {...item, loanId: loan.id}; form = {condicao:'CONSERVADO'}; modal = 'return'">Devolver</button>
-                      </template>
+                      <div v-if="!item.dataDevolucaoReal" class="loan-actions">
+                        <template v-if="canRenew">
+                          <button v-if="item.renovacoesRestantes !== 0" class="text-btn" :disabled="renewingItems.has(item.id)" @click="renewLoanItem(loan, item)">
+                            {{ renewingItems.has(item.id) ? 'Renovando...' : 'Renovar' }}
+                          </button>
+                          <span class="renewal-limit" role="status">{{ item.renovacoesRestantes === 0 ? renewalLimitMessage : '' }}</span>
+                        </template>
+                        <button v-if="can('loan_return')" class="text-btn" :disabled="renewingItems.has(item.id)" @click="selected = {...item, loanId: loan.id}; openForm('return', {condicao:'CONSERVADO'})">Devolver</button>
+                      </div>
                     </td>
                   </tr>
                 </template>
@@ -274,10 +339,10 @@ onMounted(async () => { try { genres.value = items(await request('/genres')) } c
         <div v-if="['leitores','circulacao','meus','equipe','auditoria'].includes(page) && pagination.totalPages > 1" class="pager"><button class="btn btn-outline" :disabled="pagination.page === 0" @click="load(page,pagination.page-1)">Anterior</button><span>Página {{ pagination.page + 1 }} de {{ pagination.totalPages }}</span><button class="btn btn-outline" :disabled="pagination.page + 1 >= pagination.totalPages" @click="load(page,pagination.page+1)">Próxima</button></div><div v-if="page === 'auditoria'" class="panel table-wrap"><table><thead><tr><th>Data</th><th>Usuário</th><th>Ação</th><th>Entidade</th><th>IP</th></tr></thead><tbody><tr v-for="a in audit" :key="a.id"><td>{{ date(a.dataHora) }}</td><td>{{ a.usuario?.nome || '—' }}</td><td>{{ a.acao }}</td><td>{{ a.entidade || '—' }}</td><td>{{ a.ip || '—' }}</td></tr></tbody></table></div>
       </div>
     </main>
-    <Extras v-if="extra" :kind="extra" :data="extraData" @close="extra = ''; extraData = null" @changed="load(); if (modal === 'book') openBook(selected); request('/genres').then(v => genres = v)" />
-    <div v-if="loginOpen || modal" class="modal-backdrop" @click.self="closeModal"><section class="modal" role="dialog" aria-modal="true" :aria-label="loginOpen ? 'Entrar' : 'Detalhes'"><div class="modal-head"><div><span class="eyebrow">BIBLIOTECA COMUNITÁRIA</span><h2>{{ loginOpen ? 'Bem-vindo de volta' : ({book:'Detalhes do livro',bookForm:form.id ? 'Editar livro' : 'Cadastrar livro',readerForm:form.id ? 'Editar leitor' : 'Cadastrar leitor',loanForm:'Novo empréstimo',return:'Registrar devolução',userForm:'Cadastrar usuário'})[modal] }}</h2></div><button class="icon-btn" aria-label="Fechar" :disabled="savingForm || addingCopies" @click="closeModal">×</button></div>
+    <Extras v-if="extra" :kind="extra" :data="extraData" @close="extra = ''; extraData = null" @changed="refreshAfterExtra" />
+    <AppDialog v-if="loginOpen || modal" :title="dialogTitle" :busy="dialogBusy" @close="closeModal">
       <div v-if="error" class="alert" role="alert">{{ error }}</div>
-      <form v-if="loginOpen" class="form-stack" @submit.prevent="login"><p>Entre para acessar sua conta.</p><label>E-mail<input v-model="credentials.email" type="email" autocomplete="username" required></label><label>Senha<input v-model="credentials.senha" type="password" autocomplete="current-password" required></label><button class="btn btn-primary" :disabled="busy">Entrar</button></form>
+      <form v-if="loginOpen" class="form-stack" @submit.prevent="login"><p>Entre para acessar sua conta.</p><label>E-mail<input v-model="credentials.email" type="email" autocomplete="username" required></label><label>Senha<input v-model="credentials.senha" type="password" autocomplete="current-password" required></label><button class="btn btn-primary" :disabled="signingIn">{{ signingIn ? 'Entrando...' : 'Entrar' }}</button></form>
       <div v-else-if="modal === 'book' && selected" class="detail-body">
         <h2>{{ selected.titulo }}</h2>
         <p>{{ selected.autor }} · {{ selected.editora || 'Editora não informada' }} <span v-if="selected.anoPublicacao">· {{ selected.anoPublicacao }}</span></p>
@@ -299,6 +364,7 @@ onMounted(async () => { try { genres.value = items(await request('/genres')) } c
               <input v-model.number="copyQuantity" type="number" min="1" :max="maxCopiesPerBatch" :disabled="addingCopies" required>
             </label>
             <div><button class="btn btn-outline" :disabled="addingCopies">{{ addingCopies ? 'Adicionando...' : 'Adicionar exemplares' }}</button></div>
+            <div role="status"><p v-if="copyNotice" class="modal-success">{{ copyNotice }}</p></div>
           </form>
         </div>
         <div v-if="can('book_update')" class="modal-actions">
@@ -306,7 +372,7 @@ onMounted(async () => { try { genres.value = items(await request('/genres')) } c
           <button v-if="can('book_delete')" class="btn btn-outline" :disabled="addingCopies" @click="action(`/books/${selected.id}`,'DELETE',undefined,'Livro inativado.'); modal = ''">Inativar</button>
         </div>
       </div>
-      <LoanForm v-else-if="modal === 'loanForm'" @saved="loanSaved" @cancel="modal = ''" />
+      <LoanForm v-else-if="modal === 'loanForm'" v-model:submitting="savingLoan" @saved="loanSaved" @cancel="closeModal" />
       <form v-else class="form-stack" @submit.prevent="submitForm">
         <template v-if="modal === 'bookForm'">
           <label>Título<input v-model="form.titulo" required></label>
@@ -336,7 +402,7 @@ onMounted(async () => { try { genres.value = items(await request('/genres')) } c
           <button class="btn btn-primary" :disabled="savingForm">{{ savingForm ? 'Salvando...' : 'Salvar' }}</button>
         </div>
       </form>
-    </section></div>
-    <div v-if="notice" class="toast-stack" role="status"><div class="toast">{{ notice }}</div></div>
+    </AppDialog>
+    <div class="toast-stack" role="status"><div v-if="notice" class="toast">{{ notice }}</div></div>
   </div>
 </template>
